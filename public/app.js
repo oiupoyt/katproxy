@@ -3,12 +3,18 @@
  */
 
 // Configuration & State
-const DEFAULT_API_URL = 'https://katproxy-api.oiupoyt.space';
+// Placeholder default for self-hosting: configure your API endpoint or pass ?api=https://your-api.com
+const DEFAULT_API_URL = 'YOUR_BACKEND_API_URL';
 const LOCAL_DEV_URL = 'http://localhost:5050';
 
-const apiBase = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.has('api')) {
+  localStorage.setItem('katproxy_api', urlParams.get('api').replace(/\/+$/, ''));
+}
+const isLocalOrigin = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+const apiBase = isLocalOrigin
   ? LOCAL_DEV_URL
-  : DEFAULT_API_URL;
+  : (window.KATPROXY_API || localStorage.getItem('katproxy_api') || (DEFAULT_API_URL === 'YOUR_BACKEND_API_URL' ? '' : DEFAULT_API_URL));
 
 const state = {
   protocol: 'all',

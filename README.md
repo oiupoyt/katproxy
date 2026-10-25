@@ -15,6 +15,19 @@ minimal proxy list aggregator and live TCP latency prober.
 - export full proxy lists as `.txt` or copy all visible to clipboard
 - auto-refresh timer loop with manual re-probe trigger
 
+## configuration
+
+If self-hosting the frontend separately from the backend, configure your API endpoint in `public/app.js` by setting `DEFAULT_API_URL`:
+```javascript
+const DEFAULT_API_URL = 'https://your-api-domain.com';
+```
+
+Or connect dynamically in the browser by passing `?api=...`:
+```
+https://your-frontend.com/?api=https://your-api-domain.com
+```
+(Saved to `localStorage` for future visits).
+
 ## backend (rust)
 
 ```bash
