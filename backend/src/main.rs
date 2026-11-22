@@ -1,6 +1,7 @@
 mod models;
 mod fetcher;
 mod checker;
+mod geo;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,10 +15,10 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use reqwest::Client;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::models::{
@@ -25,6 +26,10 @@ use crate::models::{
 };
 
 const REFRESH_INTERVAL_SECS: u64 = 15 * 60; // 15 mins
+/// Concurrent TCP probes. Every proxy is probed each cycle; ~10k mostly-dead
+/// proxies at 150 x 2s finish in about two minutes on the 2 vCPU host.
+const DEFAULT_CHECK_CONCURRENCY: usize = 150;
+const CHECK_TIMEOUT: Duration = Duration::from_millis(2000);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,6 +40,9 @@ pub struct AppState {
     pub is_checking: Arc<AtomicBool>,
     pub start_time: Instant,
     pub http_client: Client,
+    pub fetcher: Arc<Mutex<fetcher::Fetcher>>,
+    pub geo: Arc<RwLock<Option<Arc<geo::GeoDb>>>>,
+    pub check_concurrency: usize,
 }
 
 #[tokio::main]
@@ -58,6 +66,13 @@ async fn main() {
         is_checking: Arc::new(AtomicBool::new(false)),
         start_time: Instant::now(),
         http_client: client,
+        fetcher: Arc::new(Mutex::new(fetcher::Fetcher::default())),
+        geo: Arc::new(RwLock::new(None)),
+        check_concurrency: std::env::var("CHECK_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(DEFAULT_CHECK_CONCURRENCY),
     };
 
     // Spawn background refresh worker
@@ -117,16 +132,60 @@ async fn main() {
         .expect("Server failed during execution");
 }
 
-/// Run full refresh cycle: fetch upstreams, deduplicate, probe top batch
+/// Load the geo DB on first use and re-download it once it is older than geo::DB_MAX_AGE.
+async fn ensure_geo_db(state: &AppState) -> Option<Arc<geo::GeoDb>> {
+    let current = state.geo.read().await.clone();
+    if current.is_some() && !geo::needs_refresh(&geo::db_path()) {
+        return current;
+    }
+    match geo::load_or_download(&state.http_client).await {
+        Some(db) => {
+            let db = Arc::new(db);
+            *state.geo.write().await = Some(db.clone());
+            Some(db)
+        }
+        // Keep serving the DB already in memory if a refresh attempt fails.
+        None => current,
+    }
+}
+
+/// Fill in country for proxies whose source gave none. Returns (resolved, still_unknown).
+fn apply_geo(proxies: &mut [Proxy], db: &geo::GeoDb) -> (usize, usize) {
+    let (mut resolved, mut unknown) = (0, 0);
+    for p in proxies.iter_mut().filter(|p| p.country == "UN" || p.country.is_empty()) {
+        match db.lookup(&p.host) {
+            Some(cc) => {
+                p.country = cc.to_string();
+                p.country_name = geo::country_name(cc).unwrap_or(cc).to_string();
+                resolved += 1;
+            }
+            None => unknown += 1,
+        }
+    }
+    (resolved, unknown)
+}
+
+/// Run full refresh cycle: fetch upstreams, deduplicate, geolocate, then probe every proxy
 async fn run_refresh_cycle(state: &AppState) {
     if state.is_refreshing.swap(true, Ordering::SeqCst) {
         return;
     }
 
     info!("[Server] Running background proxy refresh cycle...");
-    let fetched = fetcher::fetch_all_proxies(&state.http_client).await;
+    let mut fetched = state.fetcher.lock().await.fetch_all_proxies(&state.http_client).await;
 
     if !fetched.is_empty() {
+        match ensure_geo_db(state).await {
+            Some(db) => {
+                let (resolved, unknown) = apply_geo(&mut fetched, &db);
+                info!("[Geo] Resolved {} proxies via IP DB, {} still unknown", resolved, unknown);
+            }
+            None => {
+                let unknown = fetched.iter().filter(|p| p.country == "UN").count();
+                warn!("[Geo] Geo DB unavailable; {} of {} proxies have no country", unknown, fetched.len());
+            }
+        }
+
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -136,43 +195,40 @@ async fn run_refresh_cycle(state: &AppState) {
 
         {
             let mut lock = state.proxies.write().await;
+            let carried = checker::carry_over(&mut fetched, &lock);
+            info!("[Server] Carried over check results for {} proxies", carried);
             *lock = fetched;
         }
 
         state.last_updated.store(now_ts, Ordering::SeqCst);
         state.next_refresh_time.store(next_refresh, Ordering::SeqCst);
 
-        // Run background TCP latency probe on top 350 proxies
         if !state.is_checking.swap(true, Ordering::SeqCst) {
             let probe_state = state.clone();
             tokio::spawn(async move {
-                info!("[Server] Starting background TCP latency verification...");
-                let mut proxies_clone = {
+                let targets: Vec<(String, String, u16)> = {
                     let lock = probe_state.proxies.read().await;
-                    lock.clone()
+                    lock.iter().map(|p| (p.id.clone(), p.host.clone(), p.port)).collect()
                 };
-
-                let target_len = proxies_clone.len().min(350);
-                if target_len > 0 {
-                    checker::probe_proxies_batch(
-                        &mut proxies_clone[..target_len],
-                        40,
-                        Duration::from_millis(2000),
-                    )
-                    .await;
-
-                    // Update store with probed results
+                info!(
+                    "[Server] Starting TCP latency verification of {} proxies (concurrency {})...",
+                    targets.len(),
+                    probe_state.check_concurrency
+                );
+                let results = checker::probe_all(targets, probe_state.check_concurrency, CHECK_TIMEOUT).await;
+                let alive = results.values().filter(|r| r.alive).count();
+                // Applied by id: the list may have been replaced by a refresh meanwhile.
+                let applied = {
                     let mut lock = probe_state.proxies.write().await;
-                    for (i, p) in proxies_clone.into_iter().take(target_len).enumerate() {
-                        if i < lock.len() {
-                            lock[i].alive = p.alive;
-                            lock[i].latency = p.latency;
-                            lock[i].last_checked = p.last_checked;
-                        }
-                    }
-                }
+                    checker::apply_results(&mut lock, &results)
+                };
                 probe_state.is_checking.store(false, Ordering::SeqCst);
-                info!("[Checker] Latency probing completed.");
+                info!(
+                    "[Checker] Latency probing completed: {} alive of {} probed ({} applied)",
+                    alive,
+                    results.len(),
+                    applied
+                );
             });
         }
     }
