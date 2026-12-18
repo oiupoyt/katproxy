@@ -3,8 +3,8 @@
  */
 
 // Configuration & State
-// Placeholder default for self-hosting: configure your API endpoint or pass ?api=https://your-api.com
-const DEFAULT_API_URL = 'YOUR_BACKEND_API_URL';
+// Default backend. Self-hosters: change this or pass ?api=https://your-api.com
+const DEFAULT_API_URL = 'https://katproxy-api.oiupoyt.space';
 const LOCAL_DEV_URL = 'http://localhost:5050';
 
 const urlParams = new URLSearchParams(window.location.search);
